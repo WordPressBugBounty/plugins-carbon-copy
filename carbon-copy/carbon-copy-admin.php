@@ -138,8 +138,10 @@ function carbon_copy_plugin_upgrade()
 	add_option( 'carbon_copy_copycomments', '0' );
 	add_option( 'carbon_copy_copymenuorder', '0' );
 
+	add_option( 'carbon_copy_admin_slug_column', '0' );
+	add_option( 'carbon_copy_keyboard_save', '0' );
 	add_option( 'carbon_copy_widgets_classic', '0' );
-  add_option( 'carbon_copy_widgets', '0' );
+	add_option( 'carbon_copy_widgets', '0' );
 	add_option( 'carbon_copy_menus', '0' );
 	
 	// ! carbon copy roles
@@ -387,7 +389,7 @@ function carbon_copy_custom_box_html( $post )
 // Add link to action list for 'post_row_actions'
 function carbon_copy_make_duplicate_link_row( $actions, $post )
 {
-	if( carbon_copy_is_current_user_allowed_to_copy() && carbon_copy_is_post_type_enabled( $post->post_type ) )
+	if( carbon_copy_can_copy_post( $post ) )
 	{
 		$title = _draft_or_post_title( $post );
 
@@ -407,7 +409,7 @@ function carbon_copy_add_carbon_copy_button()
 	{
 		$id = intval( $_GET['post'] );
 		$post = get_post( $id );
-		if( carbon_copy_is_current_user_allowed_to_copy() && carbon_copy_is_post_type_enabled( $post->post_type ) )
+		if( carbon_copy_can_copy_post( $post ) )
 		{
 ?>
 <div id="duplicate-action">
@@ -460,6 +462,11 @@ function carbon_copy_save_as_new_post( $status = '' )
 	// Copy and insert post
 	if( isset( $post ) && $post != null )
 	{
+		if( ! carbon_copy_can_copy_post( $post ) )
+		{
+			wp_die( esc_html__( 'You are not allowed to copy this item.', 'carbon-copy' ), 403 );
+		}
+
 		$post_type = $post->post_type;
 		$new_id = carbon_copy_create_duplicate( $post, $status );
 		
@@ -560,6 +567,8 @@ function carbon_copy_copy_post_meta_info( $new_id, $post )
 	}	
 	$meta_blacklist[] = '_edit_lock'; // edit lock
 	$meta_blacklist[] = '_edit_last'; // edit lock
+	$meta_blacklist[] = '_wp_attached_file'; // never share an attachment's file on disk
+	$meta_blacklist[] = '_wp_attachment_metadata';
 	if( get_option( 'carbon_copy_copytemplate' ) == 0 )
 	{
 		$meta_blacklist[] = '_wp_page_template';
@@ -685,6 +694,8 @@ function carbon_copy_copy_children( $new_id, $post, $status = '' )
 	{
 		if( $child->post_type == 'attachment' )
 			continue;
+		if( ! current_user_can( 'edit_post', $child->ID ) )
+			continue;
 		carbon_copy_create_duplicate( $child, $status, $new_id );
 	}
 }
@@ -734,7 +745,7 @@ function carbon_copy_create_duplicate( $post, $status = '', $parent_id = '' )
 {
 	do_action( 'carbon_copy_pre_copy' );
 
-	if( ! carbon_copy_is_post_type_enabled( $post->post_type ) && $post->post_type != 'attachment' )
+	if( ! carbon_copy_is_post_type_enabled( $post->post_type ) || 'attachment' == $post->post_type )
 		wp_die( esc_html__( 'Copy features for this post type are not enabled in options page', 'carbon-copy' ) );
 
 	$new_post_status = ( empty( $status ) )? $post->post_status : $status;
@@ -931,7 +942,8 @@ function carbon_copy_action_handler( $redirect_to, $doaction, $post_ids )
 	foreach( $post_ids as $post_id )
 	{
 		$post = get_post( $post_id );
-		if( ! empty( $post ) )
+		// Skip anything the current user may not copy: not editable by them, attachment, or disabled post type
+		if( ! empty( $post ) && carbon_copy_can_copy_post( $post ) )
 		{
 			if( get_option( 'carbon_copy_copychildren' ) != 1
 				|| ! is_post_type_hierarchical( $post->post_type )
@@ -960,6 +972,135 @@ function carbon_copy_has_ancestors_marked( $post, $post_ids )
 		}
 	}
 	return( $ancestors_in_array !== 0 );
+}
+
+// Carbon Copy Admin Slug Column
+// Special thanks to Chuck Reynolds (https://chuckreynolds.com) for the original Admin Slug Column plugin (https://github.com/chuckreynolds/Admin-Slug-Column)
+$carbon_copy_admin_slug_column_init = get_option( 'carbon_copy_admin_slug_column' );
+if( $carbon_copy_admin_slug_column_init == '1' )
+{
+	add_action( 'plugins_loaded', function() { new ccAdminSlugColumn(); } );
+}
+// Class ccAdminSlugColumn
+class ccAdminSlugColumn
+{
+	// Constructor for ccAdminSlugColumn Class
+	public function __construct()
+	{
+		add_action( 'current_screen', [ $this, 'init' ] );
+	}
+	/**
+	 * Initialize the plugin
+	 * @param WP_Screen $current_screen The current screen object.
+	 * @return void
+	 */
+	public function init( WP_Screen $current_screen ): void
+	{
+		if ( 'edit' !== $current_screen->base )
+		{
+			return;
+		}
+		add_filter( "manage_{$current_screen->post_type}_posts_columns", [ $this, 'add_column' ], 10, 1 );
+		add_action( "manage_{$current_screen->post_type}_posts_custom_column", [ $this, 'display_column' ], 10, 2 );
+	}
+	/**
+	 * Adds Slug column to Posts list column
+	 * @param array<string, string> $columns An array of column names.
+	 * @return array<string, string> Modified array of column names.
+	 */
+	public function add_column( array $columns ): array
+	{
+		$new_columns = [];
+		$insert_after = 'title';
+		foreach ( $columns as $key => $value )
+		{
+			$new_columns[ $key ] = $value;
+			if ( $key === $insert_after )
+			{
+				$new_columns['wpasc-slug'] = __( 'URL Path', 'admin-slug-column' );
+			}
+		}
+		return $new_columns;
+	}
+	/**
+	 * Displays the slug and/or path in the custom column
+	 * @param string $column_name Name of the column.
+	 * @param int    $post_id     Post ID.
+	 * @return void
+	 */
+	public function display_column( string $column_name, int $post_id ): void
+	{
+		if ( 'wpasc-slug' !== $column_name )
+		{
+			return;
+		}
+		$post = get_post( $post_id );
+		if ( ! $post instanceof WP_Post )
+		{
+			return;
+		}
+		if ( in_array( $post->post_status, [ 'draft', 'pending', 'future' ], true ) )
+		{
+			$this->display_draft_slug( $post );
+		} else {
+			$this->display_published_slug( $post );
+		}
+	}
+	/**
+	 * Displays the slug for draft, pending, or future posts
+	 * @param WP_Post $post Post object.
+	 * @return void
+	 */
+	private function display_draft_slug( WP_Post $post ): void
+	{
+		$post_draft_url_array = get_sample_permalink( $post );
+		if ( ! is_array( $post_draft_url_array ) || count( $post_draft_url_array ) !== 2 )
+		{
+			return;
+		}
+		$post_draft_url_pre = str_replace( home_url(), '', $post_draft_url_array[0] );
+		// urldecode() not needed here; get_sample_permalink()[1] already handles multibyte decoding.
+		// preg_replace handles any CPT rewrite tag placeholder, not just %postname%/%pagename%.
+		$post_slug = preg_replace( '/%[^%]+%/', $post_draft_url_array[1], $post_draft_url_pre );
+		printf(
+			'<span style="color: #999;">%s</span>',
+			esc_html( $post_slug )
+		);
+	}
+	/**
+	 * Displays the slug for published posts
+	 * @param WP_Post $post Post object.
+	 * @return void
+	 */
+	private function display_published_slug( WP_Post $post ): void
+	{
+		$permalink = get_permalink( $post );
+		if ( ! is_string( $permalink ) )
+		{
+			return;
+		}
+		$post_slug = str_replace( home_url(), '', $permalink );
+		echo esc_html( urldecode( $post_slug ) );
+	}
+}
+
+// Carbon Copy Keyboard Save
+// Special thanks to Mattia Trapani (zupolgec), Ron Valstar (sjeiti) for their original Save with Keyboard plugin (https://wordpress.org/plugins/save-with-keyboard/)
+$carbon_copy_keyboard_save_init = get_option( 'carbon_copy_keyboard_save' );
+if( $carbon_copy_keyboard_save_init == '1' )
+{
+	add_action( 'admin_enqueue_scripts', 'ccKeyboardSaveEnqueue' );
+}
+// carbon_copy_keyboard_save_enqueue
+function ccKeyboardSaveEnqueue()
+{
+	// Register script
+	wp_register_script( 'ccks_js', plugin_dir_url(__FILE__) . 'carbon-copy-keyboard-save.min.js', array('jquery'), CARBON_COPY_CURRENT_VERSION );
+	// Localize script
+	$translationArray = array( 'tooltipText' => __( 'Press $SHORTCUT$ to save.', 'save-with-keyboard' ) );
+	wp_localize_script( 'ccks_js', 'SaveWithKeyboard', $translationArray );
+	// Enqueue script
+	wp_enqueue_script( 'ccks_js' );
 }
 
 // Carbon Copy Restore Classic Widgets
